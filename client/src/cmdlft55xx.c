@@ -63,6 +63,7 @@ static uint8_t t55xx_measure_broadcast_blocks_once(bool usepwd, uint32_t passwor
 static size_t t55xx_psk3_resolve(uint8_t nblk, uint32_t *only);
 static bool t55xx_block0_rotation_ambiguous(void);
 static bool t55xx_resolve_block0_rotation(uint8_t nblk);
+static int t55xx_trace_block1_start(uint8_t offset);
 
 // Default configuration
 static t55xx_conf_block_t config = {
@@ -221,26 +222,13 @@ void Set_t55xx_Config(t55xx_conf_block_t conf) {
 static int CmdHelp(const char *Cmd);
 
 static void arg_add_t55xx_downloadlink(void *at[], uint8_t *idx, uint8_t show, uint8_t dl_mode_def) {
-    const size_t r_count = 56;
-    const size_t r_len = r_count * sizeof(uint8_t);
+    // argtable keeps these help texts and never frees them
+    static char r0[56], r1[56], r2[56], r3[56], r4[56];
 
-    char *r0 = (char *)calloc(r_count, sizeof(uint8_t));
-    char *r1 = (char *)calloc(r_count, sizeof(uint8_t));
-    char *r2 = (char *)calloc(r_count, sizeof(uint8_t));
-    char *r3 = (char *)calloc(r_count, sizeof(uint8_t));
-
-    if (r0 == NULL || r1 == NULL || r2 == NULL || r3 == NULL) {
-        PrintAndLogEx(WARNING, "Failed to allocate memory");
-        free(r0);
-        free(r1);
-        free(r2);
-        free(r3);
-        return;
-    }
-    snprintf(r0, r_len, "downlink - fixed bit length %s", (dl_mode_def == 0) ? "(detected def)" : "");
-    snprintf(r1, r_len, "downlink - long leading reference %s", (dl_mode_def == 1) ? "(detected def)" : "");
-    snprintf(r2, r_len, "downlink - leading zero %s", (dl_mode_def == 2) ? "(detected def)" : "");
-    snprintf(r3, r_len, "downlink - 1 of 4 coding reference %s", (dl_mode_def == 3) ? "(detected def)" : "");
+    snprintf(r0, sizeof(r0), "downlink - fixed bit length %s", (dl_mode_def == 0) ? "(detected def)" : "");
+    snprintf(r1, sizeof(r1), "downlink - long leading reference %s", (dl_mode_def == 1) ? "(detected def)" : "");
+    snprintf(r2, sizeof(r2), "downlink - leading zero %s", (dl_mode_def == 2) ? "(detected def)" : "");
+    snprintf(r3, sizeof(r3), "downlink - 1 of 4 coding reference %s", (dl_mode_def == 3) ? "(detected def)" : "");
 
     uint8_t n = *idx;
     at[n++] = arg_lit0(NULL, "r0", r0);
@@ -249,16 +237,7 @@ static void arg_add_t55xx_downloadlink(void *at[], uint8_t *idx, uint8_t show, u
     at[n++] = arg_lit0(NULL, "r3", r3);
 
     if (show == T55XX_DLMODE_ALL) {
-        char *r4 = (char *)calloc(r_count, sizeof(uint8_t));
-        if (r4 == NULL) {
-            PrintAndLogEx(WARNING, "Failed to allocate memory");
-            free(r0);
-            free(r1);
-            free(r2);
-            free(r3);
-            return;
-        }
-        snprintf(r4, r_len, "try all downlink modes %s", (dl_mode_def == 4) ? "(def)" : "");
+        snprintf(r4, sizeof(r4), "try all downlink modes %s", (dl_mode_def == 4) ? "(def)" : "");
         at[n++] = arg_lit0(NULL, "all", r4);
     }
     at[n++] = arg_param_end;
@@ -545,6 +524,11 @@ bool t55xxVerifyWrite(uint8_t block, bool page1, bool usepwd, uint8_t override, 
 
 int t55xxWrite(uint8_t block, bool page1, bool usepwd, bool testMode, uint32_t password, uint8_t downlink_mode, uint32_t data) {
 
+    // a new block 0 can change the PWD bit, so the next read with the password runs the safety check
+    if (block == T55x7_CONFIGURATION_BLOCK && page1 == false) {
+        config.pwd_known = false;
+    }
+
     uint8_t flags;
     flags  = (usepwd)   ? 0x1 : 0;
     flags |= (page1)    ? 0x2 : 0;
@@ -804,6 +788,8 @@ static int CmdT55xxSetConfig(const char *Cmd) {
 
     config.block0Status = USERSET;
     if (gotconf) {
+        // the user's block 0 replaces the PWD bit detect found, so the next read with the password runs the safety check
+        config.pwd_known = false;
         SetConfigWithBlock0Ex(block0, config.offset, config.Q5);
     }
 
@@ -822,7 +808,7 @@ int T55xxReadBlockEx(uint8_t block, bool page1, bool usepwd, uint8_t override, u
         // override = 2 (override and no display)
         if (override == 0) {
             // A live detect (lf t55xx detect -p) that recovered this password already confirmed the PWD bit is set.
-            bool detect_confirmed_pwd = (config.pwd_known && config.usepwd && config.pwd == password);
+            bool detect_confirmed_pwd = (config.pwd_known && config.pwd_bit && config.pwd == password);
 
             if (detect_confirmed_pwd == false) {
                 if (AcquireData(T55x7_PAGE0, T55x7_CONFIGURATION_BLOCK, false, 0, downlink_mode) == false)
@@ -830,7 +816,12 @@ int T55xxReadBlockEx(uint8_t block, bool page1, bool usepwd, uint8_t override, u
 
                 if (t55xxTryDetectModulationEx(downlink_mode, false, 0, password) == false) {
                     PrintAndLogEx(WARNING, "Safety check: Could not detect if PWD bit is set in config block. Exits.");
-                    PrintAndLogEx(HINT, "Hint: Consider using the override parameter to force read.");
+                    // the read above, without the password, cleared pwd_known. Ask what the last detect found instead
+                    if (config.pwd_bit && config.pwd == password) {
+                        PrintAndLogEx(HINT, "Hint: run " _YELLOW_("lf t55xx detect -p %08X -o") " to confirm this password, or use the override parameter", password);
+                    } else {
+                        PrintAndLogEx(HINT, "Hint: Consider using the override parameter to force read.");
+                    }
                     return PM3_EWRONGANSWER;
                 } else {
                     PrintAndLogEx(WARNING, "Safety check: PWD bit is NOT set in config block. Reading without password...");
@@ -864,6 +855,13 @@ int T55xxReadBlockEx(uint8_t block, bool page1, bool usepwd, uint8_t override, u
     }
 
     return PM3_SUCCESS;
+}
+
+static void t55xx_warn_no_pwd(void) {
+    if (config.pwd_known && config.pwd_bit) {
+        PrintAndLogEx(WARNING, _YELLOW_("lf t55xx detect") " found the PWD bit set. In PWD mode no blocks are returned");
+        PrintAndLogEx(HINT, "Hint: to read the blocks, run " _YELLOW_("lf t55xx detect -p %08X -o") ", then this command with " _YELLOW_("-p %08X"), config.pwd, config.pwd);
+    }
 }
 
 static int CmdT55xxReadBlock(const char *Cmd) {
@@ -932,6 +930,10 @@ static int CmdT55xxReadBlock(const char *Cmd) {
     if (block > 7 && block != REGULAR_READ_MODE_BLOCK) {
         PrintAndLogEx(NORMAL, "Block must be between 0 and 7");
         return PM3_ESOFT;
+    }
+
+    if (usepwd == false && block != REGULAR_READ_MODE_BLOCK) {
+        t55xx_warn_no_pwd();
     }
 
     printT5xxHeader(page1);
@@ -1067,10 +1069,7 @@ static int CmdT55xxWakeUp(const char *Cmd) {
     else if (r3)
         downlink_mode = ref1of4;
 
-    struct p {
-        uint32_t password;
-        uint8_t flags;
-    } PACKED payload;
+    t55xx_wakeup_t payload;
 
     payload.password = password;
     payload.flags = (downlink_mode << 3);
@@ -1253,6 +1252,7 @@ static int CmdT55xxDetect(const char *Cmd) {
     // password mode gates direct access, so a live detect tells us which mode
     // the tag is in.  set before the narrowing below, which uses it
     config.pwd_known = (found && use_gb == false);
+    config.pwd_bit = config.usepwd;
 
     uint8_t nblk = 0;
     bool psk2_out = false, favoured = false;
@@ -1309,6 +1309,9 @@ static int CmdT55xxDetect(const char *Cmd) {
             rerotated = t55xx_resolve_block0_rotation(nblk);
         }
     }
+
+    // a re-anchored word can disagree with the mode detect read in. Then the PWD bit is unknown
+    if (rerotated && config.usepwd != config.pwd_bit) { config.pwd_known = false; }
 
     if (found) {
 
@@ -2020,6 +2023,12 @@ static void t55xx_ask_sweep(t55xx_conf_block_t *tests, uint8_t *hits, uint8_t do
 
 bool t55xxTryDetectModulationEx(uint8_t downlink_mode, bool print_config, uint32_t wanted_conf, uint64_t pwd) {
 
+    // A hit replaces config.pwd, so the safety check skip could apply to a password lf t55xx detect never confirmed.
+    // CmdT55xxDetect sets pwd_known again after its own search.
+    if (pwd != -1) {
+        config.pwd_known = false;
+    }
+
     t55xx_conf_block_t tests[15] = {0};
     int bitRate = 0, clk = 0, firstClockEdge = 0;
     uint8_t hits = 0, fc1 = 0, fc2 = 0, ans = 0;
@@ -2517,7 +2526,7 @@ static size_t t55xx_psk3_resolve(uint8_t nblk, uint32_t *only) {
         }
 
         // and the password bit has to match the mode the detect succeeded in
-        if (config.pwd_known && ((((cand[i] >> 4) & 1) != 0) != config.usepwd)) {
+        if (config.pwd_known && ((((cand[i] >> 4) & 1) != 0) != config.pwd_bit)) {
             continue;
         }
         if (mb != 0 && (mb % nblk) == 0) {
@@ -3156,7 +3165,7 @@ int printConfiguration(t55xx_conf_block_t b) {
         if (b.pwd_known) {
             size_t kept = 0;
             for (size_t i = 0; i < ncand; i++) {
-                if ((((cand[i] >> 4) & 1) != 0) == b.usepwd) {
+                if ((((cand[i] >> 4) & 1) != 0) == b.pwd_bit) {
                     cand[kept++] = cand[i];
                 }
             }
@@ -3230,8 +3239,10 @@ int printConfiguration(t55xx_conf_block_t b) {
     }
 
     PrintAndLogEx(INFO, " Downlink mode..... %s", GetDownlinkModeStr(b.downlink_mode));
-    PrintAndLogEx(INFO, " Password set...... %s", (b.usepwd) ? _RED_("Yes") : _GREEN_("No"));
-    if (b.usepwd) {
+    // prefer the PWD bit a live detect found. usepwd follows the last read
+    bool pwd_set = (b.pwd_known) ? b.pwd_bit : b.usepwd;
+    PrintAndLogEx(INFO, " Password set...... %s", (pwd_set) ? _RED_("Yes") : _GREEN_("No"));
+    if (pwd_set) {
         PrintAndLogEx(INFO, " Password.......... %08X", b.pwd);
     }
     PrintAndLogEx(NORMAL, "");
@@ -3458,6 +3469,14 @@ static int CmdT55xxReadTrace(const char *Cmd) {
     uint8_t repeat = (config.offset > 5) ? 32 : 0;
 
     uint8_t si = config.offset + repeat;
+
+    // the offset was found in the block 0 capture, page 1 is another one
+    int block1 = (config.Q5) ? -1 : t55xx_trace_block1_start(si);
+    if (block1 >= 0) {
+        si = (uint8_t)block1;
+    }
+
+    const uint8_t start = si;
     uint32_t bl1 = PackBits(si, 32, g_DemodBuffer);
     uint32_t bl2 = PackBits(si + 32, 32, g_DemodBuffer);
 
@@ -3551,12 +3570,13 @@ static int CmdT55xxReadTrace(const char *Cmd) {
         else
             data.year += 2010;
 
-        printT55x7Trace(data, repeat);
+        printT55x7Trace(data, start);
     }
     return PM3_SUCCESS;
 }
 
-void printT55x7Trace(t55x7_tracedata_t data, uint8_t repeat) {
+// start: bit index of block 1 in the DemodBuffer
+void printT55x7Trace(t55x7_tracedata_t data, uint8_t start) {
     PrintAndLogEx(INFO, "--- " _CYAN_("T55x7 Trace Information") " ----------------------------------");
     PrintAndLogEx(INFO, " ACL Allocation class (ISO/IEC 15963-1)  : 0x%02X ( %d )", data.acl, data.acl);
     PrintAndLogEx(INFO, " MFC Manufacturer ID (ISO/IEC 7816-6)    : 0x%02X ( %d ) - %s", data.mfc, data.mfc, getTagInfo(data.mfc));
@@ -3569,8 +3589,8 @@ void printT55x7Trace(t55x7_tracedata_t data, uint8_t repeat) {
     PrintAndLogEx(INFO, "     Die Number..... %d", data.dw);
     PrintAndLogEx(INFO, "-------------------------------------------------------------");
     PrintAndLogEx(INFO, " Raw Data - Page 1");
-    PrintAndLogEx(INFO, "     Block 1... %08X - %s", data.bl1, sprint_bytebits_bin(g_DemodBuffer + config.offset + repeat, 32));
-    PrintAndLogEx(INFO, "     Block 2... %08X - %s", data.bl2, sprint_bytebits_bin(g_DemodBuffer + config.offset + repeat + 32, 32));
+    PrintAndLogEx(INFO, "     Block 1... %08X - %s", data.bl1, sprint_bytebits_bin(g_DemodBuffer + start, 32));
+    PrintAndLogEx(INFO, "     Block 2... %08X - %s", data.bl2, sprint_bytebits_bin(g_DemodBuffer + start + 32, 32));
     PrintAndLogEx(NORMAL, "");
 
     /*
@@ -3985,6 +4005,10 @@ static int CmdT55xxDump(const char *Cmd) {
 
     bool success = true;
 
+    if (usepwd == false) {
+        t55xx_warn_no_pwd();
+    }
+
     PrintAndLogEx(NORMAL, "");
     PrintAndLogEx(INFO, "------------------------- " _CYAN_("T55xx tag memory") " -----------------------------");
 
@@ -4008,6 +4032,11 @@ static int CmdT55xxDump(const char *Cmd) {
         }
     }
 
+    if (success == false) {
+        PrintAndLogEx(FAILED, "Page 0 not read in full");
+        return PM3_ESOFT;
+    }
+
     if (nosave) {
         PrintAndLogEx(INFO, "Called with no save option");
         PrintAndLogEx(NORMAL, "");
@@ -4015,31 +4044,27 @@ static int CmdT55xxDump(const char *Cmd) {
     }
 
     // all ok, save dump to file
-    if (success) {
-
-        // set default filename, if not set by user
-        if (strlen(filename) == 0) {
-            strcpy(filename, "lf-t55xx");
-            for (uint8_t i = 1; i <= 7; i++) {
-                if ((cardmem[i].blockdata != 0x00) && (cardmem[i].blockdata != 0xFFFFFFFF)) {
-                    snprintf(filename + strlen(filename), sizeof(filename) - strlen(filename), "-%08X", cardmem[i].blockdata);
-                } else {
-                    break;
-                }
+    // set default filename, if not set by user
+    if (strlen(filename) == 0) {
+        strcpy(filename, "lf-t55xx");
+        for (uint8_t i = 1; i <= 7; i++) {
+            if ((cardmem[i].blockdata != 0x00) && (cardmem[i].blockdata != 0xFFFFFFFF)) {
+                snprintf(filename + strlen(filename), sizeof(filename) - strlen(filename), "-%08X", cardmem[i].blockdata);
+            } else {
+                break;
             }
-            strcat(filename, "-dump");
         }
-
-        // Swap endian so the files match the txt display
-        uint32_t data[T55x7_BLOCK_COUNT] = {0};
-
-        for (int i = 0; i < T55x7_BLOCK_COUNT; i++) {
-            data[i] = BSWAP_32(cardmem[i].blockdata);
-        }
-
-        pm3_save_dump(filename, (uint8_t *)data, (T55x7_BLOCK_COUNT * sizeof(uint32_t)), jsfT55x7);
+        strcat(filename, "-dump");
     }
 
+    // Swap endian so the files match the txt display
+    uint32_t data[T55x7_BLOCK_COUNT] = {0};
+
+    for (int i = 0; i < T55x7_BLOCK_COUNT; i++) {
+        data[i] = BSWAP_32(cardmem[i].blockdata);
+    }
+
+    pm3_save_dump(filename, (uint8_t *)data, (T55x7_BLOCK_COUNT * sizeof(uint32_t)), jsfT55x7);
     return PM3_SUCCESS;
 }
 
@@ -4218,20 +4243,19 @@ static int CmdT55xxRestore(const char *Cmd) {
 }
 */
 bool AcquireData(uint8_t page, uint8_t block, bool pwdmode, uint32_t password, uint8_t downlink_mode) {
+    // A read without the password ends detect's confirmation of the PWD bit, because the tag may have changed.
+    // If pwd_bit is clear, pwd_known stays. Detect's psk3 narrowing reads pwd_known after reads like this one.
+    if (pwdmode == false && config.pwd_bit) {
+        config.pwd_known = false;
+    }
+
     // arg0 bitmodes:
     //  b0 = pwdmode
     //  b1 = page to read from
     //  b2 = brute_mem (armside function)
     // arg1: which block to read
     // arg2: password
-    struct p {
-        uint32_t password;
-        uint8_t  blockno;
-        uint8_t  page;
-        bool     pwdmode;
-        uint8_t  downlink_mode;
-    } PACKED;
-    struct p payload;
+    t55xx_readbl_t payload;
     payload.password      = password;
     payload.blockno       = block;
     payload.page          = page & 0x1;
@@ -4247,7 +4271,9 @@ bool AcquireData(uint8_t page, uint8_t block, bool pwdmode, uint32_t password, u
         return false;
     }
 
-    getSamples(12000, false);
+    if (getSamplesEx(0, 12000, false, true) != PM3_SUCCESS) {
+        return false;
+    }
     bool ok = !getSignalProperties()->isnoise;
 
     config.usepwd = pwdmode;
@@ -4592,29 +4618,51 @@ static int CmdResetRead(const char *Cmd) {
     PacketResponseNG resp;
     clearCommandBuffer();
     SendCommandNG(CMD_LF_T55XX_RESET_READ, &flags, sizeof(flags));
-    if (WaitForResponseTimeout(CMD_LF_T55XX_RESET_READ, &resp, 2500) == false) {
+    // At 125 kHz each raw sample takes 8 us, plus setup time.
+    uint32_t timeout = MAX(2500u, 1000 + ((uint64_t)g_pm3_capabilities.bigbuf_size * 8 + 999) / 1000);
+    if (WaitForResponseTimeout(CMD_LF_T55XX_RESET_READ, &resp, timeout) == false) {
         PrintAndLogEx(WARNING, "command execution time out");
         return PM3_ETIMEOUT;
     }
 
-    if (resp.status == PM3_SUCCESS) {
-
-        uint16_t gotsize = g_pm3_capabilities.bigbuf_size - 1;
-        uint8_t *got = calloc(gotsize, sizeof(uint8_t));
-        if (got == NULL) {
-            PrintAndLogEx(WARNING, "Failed to allocate memory");
-            return PM3_EMALLOC;
-        }
-
-        PrintAndLogEx(INFO, "Downloading samples...");
-        if (!GetFromDevice(BIG_BUF, got, gotsize, 0, NULL, 0, NULL, 2500, false)) {
-            PrintAndLogEx(WARNING, "command execution time out");
-            free(got);
-            return PM3_ETIMEOUT;
-        }
-        setGraphBuffer(got, gotsize);
-        free(got);
+    if (resp.status != PM3_SUCCESS) {
+        PrintAndLogEx(WARNING, "Reset capture failed (status %d)", resp.status);
+        return resp.status;
     }
+
+    uint32_t size = g_pm3_capabilities.bigbuf_size;
+    if (size == 0) {
+        PrintAndLogEx(WARNING, "Device did not report its sample buffer size");
+        return PM3_ESOFT;
+    }
+    uint32_t count;
+    if (resp.length == sizeof(count)) {
+        count = resp.data.asDwords[0];
+    } else if (resp.length == 0) {
+        // Older firmware did not report a sample count.
+        count = size - 1;
+    } else {
+        PrintAndLogEx(WARNING, "Unexpected reset capture response length: %u", resp.length);
+        return PM3_ESOFT;
+    }
+    if (count == 0 || count > size) {
+        PrintAndLogEx(WARNING, "Invalid reset capture sample count: %" PRIu32, count);
+        return PM3_ESOFT;
+    }
+
+    uint8_t *samples = calloc(count, sizeof(uint8_t));
+    if (samples == NULL) {
+        PrintAndLogEx(WARNING, "Failed to allocate memory");
+        return PM3_EMALLOC;
+    }
+    PrintAndLogEx(INFO, "Downloading samples...");
+    if (!GetFromDevice(BIG_BUF, samples, count, 0, NULL, 0, NULL, 10000, false)) {
+        PrintAndLogEx(WARNING, "command execution time out");
+        free(samples);
+        return PM3_ETIMEOUT;
+    }
+    setGraphBuffer(samples, count);
+    free(samples);
 
     PrintAndLogEx(INFO, "Done!");
     return PM3_SUCCESS;
@@ -4951,7 +4999,7 @@ static int CmdT55xxChkPwds(const char *Cmd) {
 
 out:
     t1 = msclock() - t1;
-    PrintAndLogEx(SUCCESS, "\ntime in check pwd " _YELLOW_("%.0f") " seconds\n", (float)t1 / 1000.0);
+    PrintAndLogEx(SUCCESS, "\ntime in check pwd " _YELLOW_("%s") "\n", sprint_duration(t1));
     return PM3_SUCCESS;
 }
 
@@ -5057,7 +5105,7 @@ static int CmdT55xxBruteForce(const char *Cmd) {
         PrintAndLogEx(WARNING, "Bruteforce failed, last tried: [ " _YELLOW_("%08X") " ]", curr);
 
     t1 = msclock() - t1;
-    PrintAndLogEx(SUCCESS, "\ntime in bruteforce " _YELLOW_("%.0f") " seconds\n", (float)t1 / 1000.0);
+    PrintAndLogEx(SUCCESS, "\ntime in bruteforce " _YELLOW_("%s") "\n", sprint_duration(t1));
     return PM3_SUCCESS;
 }
 
@@ -5215,34 +5263,87 @@ out:
     return PM3_SUCCESS;
 }
 
-// Page-1 trace data opens with allocation class ACL = 0xE0, then a manufacturer code.
-// Genuine Atmel silicon carries manufacturer 0x15 / 0x39 (the atmel / silicon preambles).
-// Cloned T5577s keep the 0xE0 ACL but use another manufacturer byte,
-// also accept a bare 8-bit ACL match
+// Page-1 trace: ACL 0xE0 then an ISO/IEC 7816-6 manufacturer code.  The 8 bit
+// ACL alone matches unrelated LF signals, so match all 16 bits.
+static const uint8_t t55xx_trace_mfc[] = {
+    0x15,   // Atmel
+    0x39,   // Silicon Craft
+    0x65,   // Tendyron, clone
+};
+
+// true if an ACL + manufacturer preamble is found with a 32 or 64 bit size.
+// Fresh size per search - preambleSearchEx() writes the period back through it.
 static bool t55xx_trace_preamble_match(void) {
-    uint8_t preamble_atmel[]   = {1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1};
-    uint8_t preamble_silicon[] = {1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 1};
-    uint8_t preamble_acl[]     = {1, 1, 1, 0, 0, 0, 0, 0};
-    size_t startIdx = 0;
 
-    if (preambleSearchEx(g_DemodBuffer, preamble_atmel, sizeof(preamble_atmel), &g_DemodBufferLen, &startIdx, false) &&
-            (g_DemodBufferLen == 32 || g_DemodBufferLen == 64)) {
-        return true;
+    for (size_t i = 0; i < ARRAYLEN(t55xx_trace_mfc); i++) {
+
+        uint8_t preamble[16] = {1, 1, 1, 0, 0, 0, 0, 0};
+        num_to_bytebits(t55xx_trace_mfc[i], 8, preamble + 8);
+
+        size_t size = g_DemodBufferLen;
+        size_t start_idx = 0;
+        if (preambleSearchEx(g_DemodBuffer, preamble, sizeof(preamble), &size, &start_idx, false) &&
+                (size == 32 || size == 64)) {
+            return true;
+        }
     }
 
-    startIdx = 0;
-    if (preambleSearchEx(g_DemodBuffer, preamble_silicon, sizeof(preamble_silicon), &g_DemodBufferLen, &startIdx, false) &&
-            (g_DemodBufferLen == 32 || g_DemodBufferLen == 64)) {
-        return true;
-    }
-
-    startIdx = 0;
-    if (preambleSearchEx(g_DemodBuffer, preamble_acl, sizeof(preamble_acl), &g_DemodBufferLen, &startIdx, false) &&
-            (g_DemodBufferLen == 32 || g_DemodBufferLen == 64)) {
-        return true;
+    // unrelated LF signals open with the 0xE0 ACL too, so this is not a clone
+    // candidate - it only shows what the 16 bit match was compared against
+    uint8_t preamble_acl[8] = {1, 1, 1, 0, 0, 0, 0, 0};
+    size_t size = g_DemodBufferLen;
+    size_t start_idx = 0;
+    if (preambleSearchEx(g_DemodBuffer, preamble_acl, sizeof(preamble_acl), &size, &start_idx, false) &&
+            (size == 32 || size == 64) && (start_idx + 16 <= g_DemodBufferLen)) {
+        PrintAndLogEx(DEBUG, "DEBUG: (t55xx) page-1 ACL at %zu period %zu, manufacturer " _YELLOW_("0x%02X")
+                      , start_idx
+                      , size
+                      , (uint8_t)bytebits_to_byte(g_DemodBuffer + start_idx + 8, 8)
+                     );
     }
 
     return false;
+}
+
+// true if page 1 block 1 starts at bit i of the DemodBuffer: ACL 0xE0 and a known manufacturer
+static bool t55xx_trace_block1_at(size_t i) {
+
+    // the trace decode indexes the DemodBuffer with a uint8_t
+    if ((i + 64 > g_DemodBufferLen) || (i + 64 > 0xFF)) {
+        return false;
+    }
+
+    if (bytebits_to_byte(g_DemodBuffer + i, 8) != 0xE0) {
+        return false;
+    }
+
+    const uint32_t mfc = bytebits_to_byte(g_DemodBuffer + i + 8, 8);
+
+    for (size_t m = 0; m < ARRAYLEN(t55xx_trace_mfc); m++) {
+
+        if (mfc == t55xx_trace_mfc[m]) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// bit index of page 1 block 1 in the DemodBuffer: offset if block 1 is there, else the first match; -1 if not found
+static int t55xx_trace_block1_start(uint8_t offset) {
+
+    if (t55xx_trace_block1_at(offset)) {
+        return offset;
+    }
+
+    for (size_t i = 0; i + 64 <= 0xFF; i++) {
+
+        if (t55xx_trace_block1_at(i)) {
+            return (int)i;
+        }
+    }
+
+    return -1;
 }
 
 bool tryDetectP1(bool getData) {
@@ -5416,6 +5517,10 @@ static int CmdT55xxDetectPage1(const char *Cmd) {
 
     if (downlink_mode > 3)
         downlink_mode = 0;
+
+    // sanity check.
+    if (SanityOfflineCheck(use_graphbuf) != PM3_SUCCESS)
+        return PM3_ESOFT;
 
     bool found = false;
     uint8_t found_mode = 0;
@@ -6146,7 +6251,7 @@ static command_t CommandTable[] = {
     {"deviceconfig", CmdT55xxSetDeviceConfig, IfPm3Lf,         "Set/Get T55XX device configuration"},
     {"dump",         CmdT55xxDump,            IfPm3Lf,         "Dump T55xx card Page 0 block 0-7"},
     {"info",         CmdT55xxInfo,            AlwaysAvailable, "Show T55x7 configuration data (page 0/ blk 0)"},
-    {"p1detect",     CmdT55xxDetectPage1,     IfPm3Lf,         "Try detecting if this is a t55xx tag by reading page 1"},
+    {"p1detect",     CmdT55xxDetectPage1,     AlwaysAvailable, "Try detecting if this is a t55xx tag by reading page 1"},
     {"read",         CmdT55xxReadBlock,       IfPm3Lf,         "Read T55xx block data"},
     {"resetread",    CmdResetRead,            IfPm3Lf,         "Send Reset Cmd then lf read the stream to attempt to identify the start"},
     {"restore",      CmdT55xxRestore,         IfPm3Lf,         "Restore T55xx card Page 0 / Page 1 blocks"},

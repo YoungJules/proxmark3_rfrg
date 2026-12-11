@@ -255,6 +255,7 @@ static const hintAIDList_t hintAIDList[] = {
 static uint16_t gs_frame_len = 0;
 static uint8_t gs_frames_num = 0;
 static uint16_t atsFSC[] = {16, 24, 32, 40, 48, 64, 96, 128, 256};
+static int gs_info_types = MTNONE;  // info commands the last infoHF14A card hints at, MTCLASSIC / MTULTRALIGHT / MTDESFIRE
 
 int hf14a_getversion_data(iso14a_card_select_t *card, uint64_t select_status, version_hw_t *hw) {
 
@@ -399,6 +400,15 @@ int hf14a_setconfig(hf14a_config_t *config, bool verbose) {
         SendCommandNG(CMD_HF_ISO14443A_PRINT_CONFIG, NULL, 0);
     }
 
+    // the reply comes after the device lines
+    if (config == NULL || verbose) {
+        PacketResponseNG resp;
+        if (WaitForResponseTimeout(CMD_HF_ISO14443A_PRINT_CONFIG, &resp, 2000) == false) {
+            PrintAndLogEx(WARNING, "command execution time out");
+            return PM3_ETIMEOUT;
+        }
+    }
+
     return PM3_SUCCESS;
 }
 
@@ -444,8 +454,6 @@ static int hf_14a_config_example(void) {
     return PM3_SUCCESS;
 }
 static int CmdHf14AConfig(const char *Cmd) {
-    if (!g_session.pm3_present) return PM3_ENOTTY;
-
     CLIParserContext *ctx;
     CLIParserInit(&ctx, "hf 14a config",
                   "Configure 14a settings (use with caution)\n"
@@ -1010,7 +1018,7 @@ static int CmdHF14AInfo(const char *Cmd) {
 
     CLIParserFree(ctx);
 
-    infoHF14A(verbose, do_nack_test, do_aid_search);
+    infoHF14A(verbose, do_nack_test, do_aid_search, true);
     return PM3_SUCCESS;
 }
 
@@ -1064,7 +1072,7 @@ static int CmdHF14ACUIDs(const char *Cmd) {
             PrintAndLogEx(SUCCESS, "%s", sprint_hex_inrow(card->uid, card->uidlen));
         }
     }
-    PrintAndLogEx(SUCCESS, "end: %" PRIu64 " seconds", (msclock() - t1) / 1000);
+    PrintAndLogEx(SUCCESS, "end: %s", sprint_duration(msclock() - t1));
     return PM3_SUCCESS;
 }
 
@@ -1193,18 +1201,7 @@ int CmdHF14ASim(const char *Cmd) {
         FLAG_SET_UID_IN_EMUL(flags);
     }
 
-    struct {
-        uint8_t tagtype;
-        uint16_t flags;
-        uint8_t uid[10];
-        uint8_t exitAfter;
-        uint8_t rats[20];
-        uint8_t ulauth_1a1_len;
-        uint8_t ulauth_1a2_len;
-        uint8_t ulauth_1a1[16];
-        uint8_t ulauth_1a2[16];
-        bool ulauth_1a2_mirror;
-    } PACKED payload;
+    hf14a_sim_t payload;
 
     memset(&payload, 0x00, sizeof(payload));
     payload.tagtype = tagtype;
@@ -2103,10 +2100,7 @@ static int CmdHF14AAntiFuzz(const char *Cmd) {
     };
     CLIExecWithReturn(ctx, Cmd, argtable, false);
 
-    struct {
-        uint8_t flag;
-        uint8_t mode;
-    } PACKED param;
+    hf14a_antifuzz_t param;
     param.flag = 0;
     FLAG_SET_UID_IN_DATA(param.flag, 4);
     if (arg_get_lit(ctx, 2)) {
@@ -3072,7 +3066,14 @@ int hf14a_aid_search(bool verbose, bool *emv_found) {
     return found;
 }
 
-int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
+int hf14a_last_info_types(void) {
+    return gs_info_types;
+}
+
+// info_hints: false holds back the hf mf / mfu / mfdes info hints, see hf14a_last_info_types()
+int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search, bool info_hints) {
+
+    gs_info_types = MTNONE;
 
     uint8_t dbg_curr = DBG_NONE;
     if (getDeviceDebugLevel(&dbg_curr) != PM3_SUCCESS) {
@@ -3174,6 +3175,7 @@ int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
     bool isST = false;
     bool isEMV = false;
     bool isFUDAN = false;
+    bool isFM11NT082C = false;
     bool isISO18092 = false;
     bool isNTAG424 = false;
     bool isSEOS = false;
@@ -3296,6 +3298,7 @@ int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
 
                         uint64_t tagT = GetHF14AMfU_Type();
                         if (tagT != MFU_TT_UL_ERROR) {
+                            isFM11NT082C = (tagT == MFU_TT_FM11NT082C);
                             ul_print_type(tagT, 0);
                             isMifareUltralight = true;
                             printTag("MIFARE Ultralight/C/NTAG Compatible");
@@ -3335,6 +3338,8 @@ int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
                         break;
                     }
                     case 0x20: {
+                        // SAK bit 3 clear, no MIFARE Classic
+                        isMifareClassic = false;
                         printTag("JCOP 31/41");
                         break;
                     }
@@ -3603,7 +3608,8 @@ int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
         isMagic = detect_mf_magic(true, MF_KEY_B, 0xFFFFFFFFFFFF);
     }
 
-    if (isMifareUltralight) {
+    // FM11NT082C block 0xF0 is real memory, would read as NTAG21x magic
+    if (isMifareUltralight && (isFM11NT082C == false)) {
         isMagic = detect_mf_magic(false, MF_KEY_A, 0);
     }
 
@@ -3651,7 +3657,10 @@ int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
             PrintAndLogEx(HINT, "Hint: Use `" _YELLOW_("hf mfu *") "` magic commands");
         }
 
-        PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf mfu info") "`");
+        gs_info_types |= MTULTRALIGHT;
+        if (info_hints) {
+            PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf mfu info") "`");
+        }
     }
 
     if (isMifarePlus && (isMagic == MAGIC_FLAG_NONE)) {
@@ -3660,7 +3669,10 @@ int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
 
     bool mfdes_hint = (isMifareDESFire && (isMagic == MAGIC_FLAG_NONE) && isEMV == false);
     if (mfdes_hint) {
-        PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf mfdes info") "`");
+        gs_info_types |= MTDESFIRE;
+        if (info_hints) {
+            PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf mfdes info") "`");
+        }
     }
 
     // transit cards known by their ATS alone, no card exchange
@@ -3734,10 +3746,12 @@ int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
         if ((isMagic & MAGIC_FLAG_GEN_2) == MAGIC_FLAG_GEN_2) {
             PrintAndLogEx(HINT, "Hint: Use `" _YELLOW_("hf mf") "` commands");
         } else {
-            PrintAndLogEx(HINT, "Hint: Try " _YELLOW_("`hf mf info`"));
+            gs_info_types |= MTCLASSIC;
+            if (info_hints) {
+                PrintAndLogEx(HINT, "Hint: Try " _YELLOW_("`hf mf info`"));
+            }
         }
     }
-
 
     PrintAndLogEx(NORMAL, "");
     DropField();
@@ -3757,15 +3771,32 @@ static bool hint_aid_match_select_response(const hintAIDList_t *entry, const uin
 }
 
 int infoHF14A4Applications(bool verbose) {
+    // unregistered proprietary AID, "F0 PM3DECOY"
+    static const uint8_t decoy_aid[] = { 0xF0, 0x50, 0x4D, 0x33, 0x44, 0x45, 0x43, 0x4F, 0x59 };
+
+    uint16_t sw = 0;
+    uint8_t result[1024] = {0};
+    size_t resultlen = 0;
+    int res = Iso7816Select(CC_CONTACTLESS, true, true, (uint8_t *)decoy_aid, sizeof(decoy_aid), result, sizeof(result), &resultlen, &sw);
+    if (res) {
+        DropField();
+        return 0;
+    }
+
+    // e.g. DESFire EV2 answers 9000 to any SELECT with Le
+    if (sw == ISO7816_OK) {
+        PrintAndLogEx(HINT, "Hint: Card answers to all AID.");
+        DropField();
+        return 0;
+    }
+
     bool cardFound[ARRAYLEN(hintAIDList)] = {0};
-    bool ActivateField = true;
     int found = 0;
     for (int i = 0; i < ARRAYLEN(hintAIDList); i++) {
-        uint16_t sw = 0;
-        uint8_t result[1024] = {0};
-        size_t resultlen = 0;
-        int res = Iso7816Select(CC_CONTACTLESS, ActivateField, true, (uint8_t *)hintAIDList[i].aid, hintAIDList[i].aid_length, result, sizeof(result), &resultlen, &sw);
-        ActivateField = false;
+        sw = 0;
+        memset(result, 0, sizeof(result));
+        resultlen = 0;
+        res = Iso7816Select(CC_CONTACTLESS, false, true, (uint8_t *)hintAIDList[i].aid, hintAIDList[i].aid_length, result, sizeof(result), &resultlen, &sw);
         if (res)
             break;
 
@@ -3795,12 +3826,22 @@ int infoHF14A4Applications(bool verbose) {
             PrintAndLogEx(INFO, "---------------------------------------------------");
         }
 
-        if (found >= ARRAYLEN(hintAIDList) - 1) {
-            PrintAndLogEx(HINT, "Hint: Card answers to all AID. It maybe the latest revision of plus/desfire/ultralight card.");
-        } else {
-            for (int i = 0; i < ARRAYLEN(hintAIDList); i++) {
-                if (cardFound[i] && strlen(hintAIDList[i].hint))
-                    PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("%s") "` commands", hintAIDList[i].hint);
+        for (int i = 0; i < ARRAYLEN(hintAIDList); i++) {
+            if ((cardFound[i] == false) || (strlen(hintAIDList[i].hint) == 0)) {
+                continue;
+            }
+
+            // several AIDs share a hint
+            bool printed = false;
+            for (int j = 0; j < i; j++) {
+                if (cardFound[j] && (strcmp(hintAIDList[j].hint, hintAIDList[i].hint) == 0)) {
+                    printed = true;
+                    break;
+                }
+            }
+
+            if (printed == false) {
+                PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("%s") "` commands", hintAIDList[i].hint);
             }
         }
     }
@@ -4016,7 +4057,7 @@ retry_ins:
     } while (cla != cla_arg[0]);
 
 out:
-    PrintAndLogEx(SUCCESS, "Runtime: %" PRIu64 " seconds\n", (msclock() - t_start) / 1000);
+    PrintAndLogEx(SUCCESS, "Runtime: %s\n", sprint_duration(msclock() - t_start));
     DropField();
     return PM3_SUCCESS;
 }
@@ -4044,198 +4085,49 @@ int CmdHF14ANdefRead(const char *Cmd) {
     bool verbose2 = arg_get_lit(ctx, 2) > 1;
     CLIParserFree(ctx);
 
-    bool activate_field = true;
-    bool keep_field_on = true;
-    uint8_t response[PM3_CMD_DATA_SIZE];
-    int resplen = 0;
-    bool backward_compatibility_v1 = false;
-
     // ---------------  Select NDEF Tag application ----------------
-    uint8_t aSELECT_AID[80];
-    int aSELECT_AID_n = 0;
-    param_gethex_to_eol("00a4040007d276000085010100", 0, aSELECT_AID, sizeof(aSELECT_AID), &aSELECT_AID_n);
-    int res = ExchangeAPDU14a(aSELECT_AID, aSELECT_AID_n, activate_field, keep_field_on, response, sizeof(response), &resplen);
+    bool backward_compatibility_v1 = false;
+    int res = NDEFType4SelectApp(ExchangeAPDU14a, true, &backward_compatibility_v1);
     if (res != PM3_SUCCESS) {
         DropField();
         return res;
     }
-
-    if (resplen < 2) {
-        DropField();
-        return PM3_ESOFT;
-    }
-
-    uint16_t sw = get_sw(response, resplen);
-    if (sw != ISO7816_OK) {
-        // Try NDEF Type 4 Tag v1.0
-        param_gethex_to_eol("00a4040007d2760000850100", 0, aSELECT_AID, sizeof(aSELECT_AID), &aSELECT_AID_n);
-        res = ExchangeAPDU14a(aSELECT_AID, aSELECT_AID_n, activate_field, keep_field_on, response, sizeof(response), &resplen);
-        if (res != PM3_SUCCESS) {
-            DropField();
-            return res;
-        }
-        if (resplen < 2) {
-            DropField();
-            return PM3_ESOFT;
-        }
-
-        sw = get_sw(response, resplen);
-        if (sw != ISO7816_OK) {
-            PrintAndLogEx(ERR, "Selecting NDEF aid failed (%04x - %s).", sw, GetAPDUCodeDescription(sw >> 8, sw & 0xff));
-            DropField();
-            return PM3_ESOFT;
-        }
-        backward_compatibility_v1 = true;
-    }
-
-    activate_field = false;
-    keep_field_on = true;
 
     // ---------------  CC file reading ----------------
-    uint8_t aSELECT_FILE_CC[30];
-    int aSELECT_FILE_CC_n = 0;
-    if (backward_compatibility_v1) {
-        param_gethex_to_eol("00a4000002e103", 0, aSELECT_FILE_CC, sizeof(aSELECT_FILE_CC), &aSELECT_FILE_CC_n);
-    } else {
-        param_gethex_to_eol("00a4000c02e103", 0, aSELECT_FILE_CC, sizeof(aSELECT_FILE_CC), &aSELECT_FILE_CC_n);
-    }
-    res = ExchangeAPDU14a(aSELECT_FILE_CC, aSELECT_FILE_CC_n, activate_field, keep_field_on, response, sizeof(response), &resplen);
+    uint8_t cc_data[NDEF_TYPE4_CC_LEN];
+    res = NDEFType4ReadCC(ExchangeAPDU14a, backward_compatibility_v1, cc_data);
     if (res != PM3_SUCCESS) {
         DropField();
         return res;
     }
-
-    sw = get_sw(response, resplen);
-    if (sw != ISO7816_OK) {
-        PrintAndLogEx(ERR, "Selecting CC file failed (%04x - %s).", sw, GetAPDUCodeDescription(sw >> 8, sw & 0xff));
-        DropField();
-        return PM3_ESOFT;
-    }
-
-    uint8_t aREAD_CC[30];
-    int aREAD_CC_n = 0;
-    param_gethex_to_eol("00b000000f", 0, aREAD_CC, sizeof(aREAD_CC), &aREAD_CC_n);
-    res = ExchangeAPDU14a(aREAD_CC, aREAD_CC_n, activate_field, keep_field_on, response, sizeof(response), &resplen);
-    if (res != PM3_SUCCESS) {
-        DropField();
-        return res;
-    }
-    sw = get_sw(response, resplen);
-    if (sw != ISO7816_OK) {
-        PrintAndLogEx(ERR, "reading CC file failed (%04x - %s).", sw, GetAPDUCodeDescription(sw >> 8, sw & 0xff));
-        DropField();
-        return PM3_ESOFT;
-    }
-
-    // Parse CC data
-    uint8_t cc_data[resplen - 2];
-    memcpy(cc_data, response, sizeof(cc_data));
-    uint8_t file_id[2] = {cc_data[9], cc_data[10]};
 
     if (verbose) {
         print_type4_cc_info(cc_data, sizeof(cc_data));
     }
 
-    uint16_t max_rapdu_size = (cc_data[3] << 8 | cc_data[4]) - 2;
-    max_rapdu_size = max_rapdu_size < sizeof(response) - 2 ? max_rapdu_size : sizeof(response) - 2;
+    // MLe - 2, 0 if MLe is too small
+    uint16_t mle = (cc_data[3] << 8) | cc_data[4];
+    size_t max_rapdu_size = (mle > 2) ? mle - 2 : 0;
 
     // ---------------  NDEF file reading ----------------
-    uint8_t aSELECT_FILE_NDEF[30];
-    int aSELECT_FILE_NDEF_n = 0;
-    if (backward_compatibility_v1) {
-        param_gethex_to_eol("00a4000002", 0, aSELECT_FILE_NDEF, sizeof(aSELECT_FILE_NDEF), &aSELECT_FILE_NDEF_n);
-    } else {
-        param_gethex_to_eol("00a4000c02", 0, aSELECT_FILE_NDEF, sizeof(aSELECT_FILE_NDEF), &aSELECT_FILE_NDEF_n);
-    }
-    memcpy(aSELECT_FILE_NDEF + aSELECT_FILE_NDEF_n, file_id, sizeof(file_id));
-    res = ExchangeAPDU14a(aSELECT_FILE_NDEF, aSELECT_FILE_NDEF_n + sizeof(file_id), activate_field, keep_field_on, response, sizeof(response), &resplen);
+    res = NDEFType4SelectFile(ExchangeAPDU14a, backward_compatibility_v1, cc_data + 9);
     if (res != PM3_SUCCESS) {
         DropField();
         return res;
     }
 
-    sw = get_sw(response, resplen);
-    if (sw != ISO7816_OK) {
-        PrintAndLogEx(ERR, "Selecting NDEF file failed (%04x - %s).", sw, GetAPDUCodeDescription(sw >> 8, sw & 0xff));
-        DropField();
-        return PM3_ESOFT;
-    }
-
-    // read first 2 bytes to get NDEF length
-    uint8_t aREAD_NDEF[30];
-    int aREAD_NDEF_n = 0;
-    param_gethex_to_eol("00b0000002", 0, aREAD_NDEF, sizeof(aREAD_NDEF), &aREAD_NDEF_n);
-    res = ExchangeAPDU14a(aREAD_NDEF, aREAD_NDEF_n, activate_field, keep_field_on, response, sizeof(response), &resplen);
+    uint8_t *ndef_file = NULL;
+    uint16_t ndef_size = 0;
+    res = NDEFType4ReadFile(ExchangeAPDU14a, max_rapdu_size, &ndef_file, &ndef_size);
     if (res != PM3_SUCCESS) {
         DropField();
         return res;
     }
 
-    sw = get_sw(response, resplen);
-    if (sw != ISO7816_OK) {
-        PrintAndLogEx(ERR, "reading NDEF file failed (%04x - %s).", sw, GetAPDUCodeDescription(sw >> 8, sw & 0xff));
+    if (ndef_size == 0) {
         DropField();
-        return PM3_ESOFT;
-    }
-
-    uint16_t ndef_size = (response[0] << 8) + response[1];
-    uint16_t offset = 2;
-
-    uint8_t *ndef_file = calloc(ndef_size, sizeof(uint8_t));
-    if (ndef_file == NULL) {
-        PrintAndLogEx(WARNING, "Failed to allocate memory");
-        DropField();
-        return PM3_EMALLOC;
-    }
-
-    if (ndef_size + offset > 0xFFFF) {
-        PrintAndLogEx(ERR, "NDEF size abnormally large in CmdHF14ANdef(). Aborting...\n");
-        free(ndef_file);
-        DropField();
-        return PM3_EOVFLOW;
-    }
-
-    for (size_t i = offset; i < ndef_size + offset; i += max_rapdu_size) {
-        size_t segment_size = max_rapdu_size < ndef_size + offset - i ? max_rapdu_size : ndef_size + offset - i;
-
-        keep_field_on = i < ndef_size + offset - max_rapdu_size;
-        aREAD_NDEF_n = 0;
-        param_gethex_to_eol("00b00000", 0, aREAD_NDEF, sizeof(aREAD_NDEF), &aREAD_NDEF_n);
-        aREAD_NDEF[2] = i >> 8;
-        aREAD_NDEF[3] = i & 0xFF;
-
-        // Segment_size is stuffed into a single-byte field below ... so error out if overflows
-        if (segment_size > 0xFFu) {
-            PrintAndLogEx(ERR, "Segment size too large (0x%zx > 0xFF)", segment_size);
-            DropField();
-            free(ndef_file);
-            return PM3_EOVFLOW;
-        }
-        aREAD_NDEF[4] = segment_size;
-
-        res = ExchangeAPDU14a(aREAD_NDEF, aREAD_NDEF_n + 1, activate_field, keep_field_on, response, sizeof(response), &resplen);
-        if (res != PM3_SUCCESS) {
-            DropField();
-            free(ndef_file);
-            return res;
-        }
-
-        sw = get_sw(response, resplen);
-        if (sw != ISO7816_OK) {
-            PrintAndLogEx(ERR, "reading NDEF file failed (%04x - %s).", sw, GetAPDUCodeDescription(sw >> 8, sw & 0xff));
-            DropField();
-            free(ndef_file);
-            return PM3_ESOFT;
-        }
-
-        if (resplen != segment_size + 2) {
-            PrintAndLogEx(ERR, "reading NDEF file failed, expected %zu bytes, got %i bytes.", segment_size, resplen - 2);
-            DropField();
-            free(ndef_file);
-            return PM3_ESOFT;
-        }
-
-        memcpy(ndef_file + (i - offset), response, segment_size);
+        PrintAndLogEx(INFO, "No NDEF message");
+        return PM3_SUCCESS;
     }
 
     if (verbose2) {
@@ -4792,19 +4684,7 @@ int CmdHF14AAIDSim(const char *Cmd) {
         FLAG_SET_UID_IN_EMUL(flags);
     }
 
-    struct {
-        uint8_t tagtype;
-        uint16_t flags;
-        uint8_t uid[10];
-        uint8_t ats[20];
-        uint8_t aid[30];
-        uint8_t selectaid_response[256];
-        uint8_t getdata_response[100];
-        uint32_t ats_len;
-        uint32_t aid_len;
-        uint32_t selectaid_response_len;
-        uint32_t getdata_response_len;
-    } PACKED payload;
+    hf14a_sim_aid_t payload;
 
     payload.tagtype = tagtype;
     payload.flags = flags;
@@ -4826,9 +4706,10 @@ int CmdHF14AAIDSim(const char *Cmd) {
     SendCommandNG(CMD_HF_ISO14443A_SIM_AID, (uint8_t *)&payload, sizeof(payload));
     PacketResponseNG resp = {0};
 
-    PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " to abort simulation");
+    PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " or " _GREEN_("<Enter>") " to abort simulation");
     bool keypress = kbd_enter_pressed();
     while (keypress == false) {
+        keypress = kbd_enter_pressed();
 
         if (WaitForResponseTimeout(CMD_HF_MIFARE_SIMULATE, &resp, 1500) == false) {
             continue;
@@ -4841,15 +4722,11 @@ int CmdHF14AAIDSim(const char *Cmd) {
         if ((flags & FLAG_NR_AR_ATTACK) != FLAG_NR_AR_ATTACK) {
             break;
         }
-
-        keypress = kbd_enter_pressed();
     }
 
     if (keypress) {
-        if ((flags & FLAG_NR_AR_ATTACK) == FLAG_NR_AR_ATTACK) {
-            // inform device to break the sim loop since client has exited
-            SendCommandNG(CMD_BREAK_LOOP, NULL, 0);
-        }
+        // inform device to break the sim loop since client has exited
+        SendCommandNG(CMD_BREAK_LOOP, NULL, 0);
     }
 
 
